@@ -148,21 +148,22 @@ jobs:
           if icon == "🟡" and findings and blocking in ("", "0") and outcome == "success":
               status = f"No blocking issues, {len(findings)} to consider."
           sha = pr["head"]["sha"][:7]
+          branch = clean(pr['head']['ref'], 40)
           lines = [
               f"*{clean(pr['title'], 150)}*",
-              f"Repo: {pr['base']['repo']['full_name']}",
-              f"Branch: {clean(pr['head']['ref'], 80)} → {pr['base']['ref']}",
-              f"Author: {clean(pr['user']['login'], 40)}  ·  Commit: {sha}",
-              f"Size: {pr.get('changed_files', 0)} file(s), +{pr.get('additions', 0)} −{pr.get('deletions', 0)}, {pr.get('commits', 0)} commit(s)",
+              f"{pr['base']['repo']['name']}  ·  by {clean(pr['user']['login'], 40)}",
           ]
-          if stats:
-              lines.append("Kiro: " + clean(stats.group(1), 160, strict=False))
-          else:
-              lines.append(f"Kiro: {clean(verdict_txt, 120)}")
+          n_files = pr.get('changed_files', 0)
+          n_commits = pr.get('commits', 0)
+          details = {"type": "label", "data": [
+              {"Branch": f"{branch}  →  {pr['base']['ref']}"},
+              {"Changes": f"{n_files} file{'s' if n_files != 1 else ''}  ·  +{pr.get('additions', 0)}  −{pr.get('deletions', 0)}  ·  {n_commits} commit{'s' if n_commits != 1 else ''}"},
+              {"Commit": sha},
+          ]}
           msg = {
               "text": "\n".join(lines),
               "card": {"title": f"{icon} PR #{pr['number']} review: {status}", "theme": "modern-inline"},
-              "slides": [],
+              "slides": [details],
               "buttons": [
                   {"label": "Open PR", "type": "+", "action": {"type": "open.url", "data": {"web": pr["html_url"]}}},
                   {"label": "Files changed", "type": "+", "action": {"type": "open.url", "data": {"web": pr["html_url"] + "/files"}}},
@@ -184,8 +185,6 @@ jobs:
                   "headers": ["File", "Change", "Findings"],
                   "rows": [{"File": clean(f[0], 100), "Change": clean(f[1] if len(f) > 1 else "", 20),
                             "Findings": clean(f[2] if len(f) > 2 else "", 20) or "0"} for f in files[:10]]}})
-          if not msg["slides"]:
-              del msg["slides"]
           print(json.dumps(msg))
           PY
           )
