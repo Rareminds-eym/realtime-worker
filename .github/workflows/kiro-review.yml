@@ -1,0 +1,195 @@
+name: Kiro Reviewer
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [qa-environment]
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+       startsWith(github.event.comment.body, '/kiro-review'))
+    concurrency:
+      group: kiro-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Look up the PR itself so comment-triggered runs use the PR's code
+      # and follow the same rules: base must be qa-environment, no forks.
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          data=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          printf '%s' "$data" > "$RUNNER_TEMP/pr.json"
+          base=$(jq -r '.base.ref' <<<"$data")
+          head_repo=$(jq -r '.head.repo.full_name' <<<"$data")
+          sha=$(jq -r '.head.sha' <<<"$data")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$base" = "qa-environment" ] && [ "$head_repo" = "$REPO" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Kiro review: base is '$base', head repo is '$head_repo'."
+          fi
+      - if: steps.pr.outputs.run == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - if: steps.pr.outputs.run == 'true'
+        id: kiro
+        uses: kirodotdev/kiro-reviewer-action@a8e5d5bfca9ce2bcbb1daf88266db9a488ab4a67 # v0.0.2
+        with:
+          kiro-api-key: ${{ secrets.KIRO_API_KEY }}
+          fail-on-blocking: false
+
+      # Post a developer-facing summary of the review to Zoho Cliq (#prweb).
+      # CLIQ_WEBHOOK_URL is the full Cliq incoming webhook URL
+      # (channelsbyname/prweb/message?zapikey=...&bot_unique_name=...).
+      # Skipped when the secret is missing, when Kiro skipped, or when the
+      # run was cancelled by a newer push. Never fails the job.
+      - name: Notify Zoho Cliq
+        if: ${{ !cancelled() && steps.pr.outputs.run == 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CLIQ_WEBHOOK_URL: ${{ secrets.CLIQ_WEBHOOK_URL }}
+          KIRO_OUTCOME: ${{ steps.kiro.outcome }}
+          KIRO_RESULT: ${{ steps.kiro.outputs.result }}
+          KIRO_BLOCKING: ${{ steps.kiro.outputs.blocking }}
+          KIRO_REVIEW_ID: ${{ steps.kiro.outputs.review-id }}
+        run: |
+          if [ -z "$CLIQ_WEBHOOK_URL" ]; then
+            echo "::notice::CLIQ_WEBHOOK_URL not set, skipping Cliq message."
+            exit 0
+          fi
+          set -o pipefail
+          case "${KIRO_RESULT:-}" in skipped*) echo "Kiro skipped ($KIRO_RESULT), no Cliq message."; exit 0;; esac
+          # Kiro's summary comment holds the findings and changed files.
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null \
+            | jq -s 'add // []' > "$RUNNER_TEMP/comments.json" \
+            || { echo "::warning::Could not read PR comments; Cliq card will have no findings."; echo '[]' > "$RUNNER_TEMP/comments.json"; }
+          (cd "$RUNNER_TEMP" && python3 -I - <<'PY' > "$RUNNER_TEMP/cliq.json"
+          import json, os, re
+          env = os.environ.get
+          tmp = env("RUNNER_TEMP")
+          pr = json.load(open(f"{tmp}/pr.json"))
+          comments = json.load(open(f"{tmp}/comments.json"))
+
+          def clean(s, n=200, strict=True):
+              # Plain one-line text: no markdown links, mentions or fake lines.
+              s = re.sub(r"\s+", " ", str(s or "")).strip()
+              s = s.replace("@", "@\u200b")
+              s = re.sub(r"[\[\]()<>*`|#]" if strict else r"[\[\]<>`]", "", s)
+              return s[:n] + ("…" if len(s) > n else "")
+
+          rid = env("KIRO_REVIEW_ID") or ""
+          summary = None
+          # Kiro keeps one summary comment per PR and edits it; prefer the one
+          # naming this run's review id, else the most recently updated one.
+          cands = [c for c in comments if "kiro-review-summary" in (c.get("body") or "")
+                   and (c.get("user") or {}).get("login") == "github-actions[bot]"]
+          match = [c for c in cands if rid and rid in c["body"]]
+          pool = match or cands
+          summary = max(pool, key=lambda c: c.get("updated_at") or "") if pool else None
+          body = (summary or {}).get("body", "")
+
+          def table(section):
+              m = re.search(r"### " + section + r"\s*\n(.*?)(?:\n\s*\n|\n###|\n<details|$)", body, re.S)
+              rows = []
+              if not m:
+                  return rows
+              for line in m.group(1).splitlines():
+                  line = line.strip()
+                  if not line.startswith("|") or set(line) <= set("|-: "):
+                      continue
+                  cells = [x.strip().replace("\x00", "|") for x in
+                           line.replace("\\|", "\x00").strip("|").split("|")]
+                  cells += [""] * (3 - len(cells))
+                  if cells and cells[0].lower() in ("severity", "file"):
+                      continue
+                  rows.append(cells)
+              return rows
+
+          head = re.search(r"^## (.+)$", body, re.M)
+          verdict = head.group(1).replace("Kiro Reviewer: ", "") if head else ""
+          stats = re.search(r"^((?:No blocking findings|\d+ blocking).*?)\.?$", body, re.M)
+
+          outcome = env("KIRO_OUTCOME")
+          blocking = env("KIRO_BLOCKING") or "0"
+          if outcome != "success":
+              icon, status = "🔴", f"Kiro review did not finish ({outcome}). Check the run log."
+          elif blocking not in ("", "0"):
+              icon, status = "🔴", f"{blocking} blocking issue(s). Fix before merging."
+          else:
+              icon = "🟡" if verdict.startswith("🟡") else "🟢"
+              status = "No blocking issues." if icon == "🟢" else "No blocking issues, some to consider."
+          verdict_txt = re.sub(r"^\W+", "", verdict).strip() or status
+
+          findings = table("Findings")
+          files = table("Changes")
+          if icon == "🟡" and findings and blocking in ("", "0") and outcome == "success":
+              status = f"No blocking issues, {len(findings)} to consider."
+          sha = pr["head"]["sha"][:7]
+          lines = [
+              f"*{clean(pr['title'], 150)}*",
+              f"Repo: {pr['base']['repo']['full_name']}",
+              f"Branch: {clean(pr['head']['ref'], 80)} → {pr['base']['ref']}",
+              f"Author: {clean(pr['user']['login'], 40)}  ·  Commit: {sha}",
+              f"Size: {pr.get('changed_files', 0)} file(s), +{pr.get('additions', 0)} −{pr.get('deletions', 0)}, {pr.get('commits', 0)} commit(s)",
+          ]
+          if stats:
+              lines.append("Kiro: " + clean(stats.group(1), 160, strict=False))
+          else:
+              lines.append(f"Kiro: {clean(verdict_txt, 120)}")
+          msg = {
+              "text": "\n".join(lines),
+              "card": {"title": f"{icon} PR #{pr['number']} review: {status}", "theme": "modern-inline"},
+              "slides": [],
+              "buttons": [
+                  {"label": "Open PR", "type": "+", "action": {"type": "open.url", "data": {"web": pr["html_url"]}}},
+                  {"label": "Files changed", "type": "+", "action": {"type": "open.url", "data": {"web": pr["html_url"] + "/files"}}},
+              ],
+          }
+          if summary:
+              msg["buttons"].insert(1, {"label": "Kiro review", "type": "+", "action": {"type": "open.url", "data": {"web": summary["html_url"]}}})
+          else:
+              msg["buttons"].append({"label": "Run log", "type": "+", "action": {"type": "open.url", "data": {"web": env("RUN_URL")}}})
+          if findings:
+              msg["slides"].append({"type": "table", "title": f"Findings ({len(findings)})", "data": {
+                  "headers": ["Severity", "Finding", "Location"],
+                  "rows": [{"Severity": clean(f[0], 20), "Finding": clean(f[1], 140, strict=False),
+                            "Location": clean(f[2] if len(f) > 2 else "", 80, strict=False)} for f in findings[:10]]}})
+              if len(findings) > 10:
+                  msg["slides"].append({"type": "text", "data": f"+{len(findings) - 10} more in the Kiro review."})
+          if files:
+              msg["slides"].append({"type": "table", "title": "Files", "data": {
+                  "headers": ["File", "Change", "Findings"],
+                  "rows": [{"File": clean(f[0], 100), "Change": clean(f[1] if len(f) > 1 else "", 20),
+                            "Findings": clean(f[2] if len(f) > 2 else "", 20) or "0"} for f in files[:10]]}})
+          if not msg["slides"]:
+              del msg["slides"]
+          print(json.dumps(msg))
+          PY
+          )
+          curl -sS --fail-with-body --connect-timeout 10 --max-time 30 \
+            --retry 2 --retry-delay 3 \
+            -X POST -H 'Content-Type: application/json' \
+            --data @"$RUNNER_TEMP/cliq.json" "$CLIQ_WEBHOOK_URL"
