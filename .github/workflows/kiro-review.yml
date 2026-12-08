@@ -50,8 +50,24 @@ jobs:
           ref: ${{ steps.pr.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # Kiro sometimes answers "THROTTLED: Too many code review requests"
+      # when several PRs land at once (all repos share one key). If the first
+      # try fails, wait 5 minutes and try once more. Cliq posts after the
+      # final try; the job fails only if the retry fails too.
       - if: steps.pr.outputs.run == 'true'
-        id: kiro
+        id: kiro_first
+        continue-on-error: true
+        uses: kirodotdev/kiro-reviewer-action@a8e5d5bfca9ce2bcbb1daf88266db9a488ab4a67 # v0.0.2
+        with:
+          kiro-api-key: ${{ secrets.KIRO_API_KEY }}
+          fail-on-blocking: false
+      - name: Wait before retrying Kiro
+        if: steps.pr.outputs.run == 'true' && steps.kiro_first.outcome == 'failure'
+        run: |
+          echo "::warning::Kiro review failed on the first try (often THROTTLED). Retrying in 5 minutes."
+          sleep 300
+      - if: steps.pr.outputs.run == 'true' && steps.kiro_first.outcome == 'failure'
+        id: kiro_retry
         uses: kirodotdev/kiro-reviewer-action@a8e5d5bfca9ce2bcbb1daf88266db9a488ab4a67 # v0.0.2
         with:
           kiro-api-key: ${{ secrets.KIRO_API_KEY }}
@@ -71,10 +87,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           CLIQ_WEBHOOK_URL: ${{ secrets.CLIQ_WEBHOOK_URL }}
-          KIRO_OUTCOME: ${{ steps.kiro.outcome }}
-          KIRO_RESULT: ${{ steps.kiro.outputs.result }}
-          KIRO_BLOCKING: ${{ steps.kiro.outputs.blocking }}
-          KIRO_REVIEW_ID: ${{ steps.kiro.outputs.review-id }}
+          KIRO_OUTCOME: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outcome || steps.kiro_first.outcome }}
+          KIRO_RESULT: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.result || steps.kiro_first.outputs.result }}
+          KIRO_BLOCKING: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.blocking || steps.kiro_first.outputs.blocking }}
+          KIRO_REVIEW_ID: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.review-id || steps.kiro_first.outputs.review-id }}
         run: |
           if [ -z "$CLIQ_WEBHOOK_URL" ]; then
             echo "::notice::CLIQ_WEBHOOK_URL not set, skipping Cliq message."
