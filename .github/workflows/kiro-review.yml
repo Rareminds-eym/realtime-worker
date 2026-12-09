@@ -10,6 +10,8 @@ permissions:
   pull-requests: write
   issues: write
   statuses: write
+  checks: read
+  actions: read
 jobs:
   review:
     if: >-
@@ -51,9 +53,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # Kiro sometimes answers "THROTTLED: Too many code review requests"
-      # when several PRs land at once (all repos share one key). If the first
-      # try fails, wait 5 minutes and try once more. Cliq posts after the
-      # final try; the job fails only if the retry fails too.
+      # when several PRs land at once (all repos share one key). Only then:
+      # wait 5 minutes and try once more. Other errors (for example a diff
+      # over Kiro's 200,000-character limit) are not retried. If the error
+      # text can't be read, it retries to be safe. Cliq posts after the
+      # final try; the job fails if the final try fails.
       - if: steps.pr.outputs.run == 'true'
         id: kiro_first
         continue-on-error: true
@@ -62,16 +66,39 @@ jobs:
           kiro-api-key: ${{ secrets.KIRO_API_KEY }}
           fail-on-blocking: false
       - name: Wait before retrying Kiro
+        id: wait
         if: steps.pr.outputs.run == 'true' && steps.kiro_first.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          echo "::warning::Kiro review failed on the first try (often THROTTLED). Retrying in 5 minutes."
+          msgs=""
+          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "review") | .id' 2>/dev/null | head -n1) || true
+          if [ -n "$job_id" ]; then
+            msgs=$(gh api "repos/$REPO/check-runs/$job_id/annotations" \
+              --jq '.[] | select(.annotation_level == "failure") | .message' 2>/dev/null) || true
+          fi
+          if [ -n "$msgs" ] && ! grep -q "THROTTLED" <<<"$msgs"; then
+            echo "::warning::Kiro failed with an error a retry won't fix, so not retrying: $(head -n1 <<<"$msgs")"
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::warning::Kiro is busy (THROTTLED) or the error was unreadable. Retrying in 5 minutes."
+          echo "retry=true" >> "$GITHUB_OUTPUT"
           sleep 300
-      - if: steps.pr.outputs.run == 'true' && steps.kiro_first.outcome == 'failure'
+      - if: steps.pr.outputs.run == 'true' && steps.wait.outputs.retry == 'true'
         id: kiro_retry
         uses: kirodotdev/kiro-reviewer-action@a8e5d5bfca9ce2bcbb1daf88266db9a488ab4a67 # v0.0.2
         with:
           kiro-api-key: ${{ secrets.KIRO_API_KEY }}
           fail-on-blocking: false
+
+      - name: Kiro failed (not retried)
+        if: steps.wait.outputs.retry == 'false'
+        run: exit 1
 
       # Post a developer-facing summary of the review to Zoho Cliq (#prweb).
       # CLIQ_WEBHOOK_URL is the full Cliq incoming webhook URL
@@ -87,10 +114,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           CLIQ_WEBHOOK_URL: ${{ secrets.CLIQ_WEBHOOK_URL }}
-          KIRO_OUTCOME: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outcome || steps.kiro_first.outcome }}
-          KIRO_RESULT: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.result || steps.kiro_first.outputs.result }}
-          KIRO_BLOCKING: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.blocking || steps.kiro_first.outputs.blocking }}
-          KIRO_REVIEW_ID: ${{ steps.kiro_first.outcome == 'failure' && steps.kiro_retry.outputs.review-id || steps.kiro_first.outputs.review-id }}
+          KIRO_OUTCOME: ${{ steps.wait.outputs.retry == 'true' && steps.kiro_retry.outcome || steps.kiro_first.outcome }}
+          KIRO_RESULT: ${{ steps.wait.outputs.retry == 'true' && steps.kiro_retry.outputs.result || steps.kiro_first.outputs.result }}
+          KIRO_BLOCKING: ${{ steps.wait.outputs.retry == 'true' && steps.kiro_retry.outputs.blocking || steps.kiro_first.outputs.blocking }}
+          KIRO_REVIEW_ID: ${{ steps.wait.outputs.retry == 'true' && steps.kiro_retry.outputs.review-id || steps.kiro_first.outputs.review-id }}
         run: |
           if [ -z "$CLIQ_WEBHOOK_URL" ]; then
             echo "::notice::CLIQ_WEBHOOK_URL not set, skipping Cliq message."
