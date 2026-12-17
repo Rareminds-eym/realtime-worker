@@ -742,8 +742,8 @@ export class RealtimeHub extends DurableObject<Env> {
         const enabled = data.enabled === true;
         this.broadcastChannel('maintenance-config-updates', 'update', { key: 'maintenance_mode', value: enabled ? 'true' : 'false' }, 'realtime-worker');
       } else if (action === 'bypass_token') {
-        const token = data.token as string | null;
-        this.broadcastChannel('maintenance-config-updates', 'update', { key: 'maintenance_bypass_token', value: token }, 'realtime-worker');
+        // Signal the change only: the token is a secret and clients re-verify their code with the server.
+        this.broadcastChannel('maintenance-config-updates', 'update', { key: 'maintenance_bypass_token' }, 'realtime-worker');
       }
     } catch (error) {
       console.error('[RealtimeHub] Error handling maintenance update:', error);
