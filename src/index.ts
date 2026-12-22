@@ -5,6 +5,7 @@ export type { QueueMessageBody };
 
 import { getPartitionId, TOTAL_PARTITIONS } from './utils';
 import { ticketPartition } from './connection-tickets';
+import { handleLiveKitRequest, type LiveKitEnv } from './livekit';
 
 export default class RealtimeWorker extends WorkerEntrypoint<Env> {
   declare env: Env;
@@ -29,6 +30,10 @@ export default class RealtimeWorker extends WorkerEntrypoint<Env> {
    * and call the DO stub via the Durable Object binding.
    */
   async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/livekit/')) {
+      return handleLiveKitRequest(request, this.env as unknown as LiveKitEnv);
+    }
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Not Found', { status: 404 });
     }
