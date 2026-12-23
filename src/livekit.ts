@@ -161,6 +161,13 @@ export async function mintLiveKitToken(
 ): Promise<{ serverUrl: string; participantToken: string; expiresAt: string }> {
   const roomName = requireNonEmptyString(input?.roomName, 'room_name');
   const identity = requireNonEmptyString(input?.identity, 'identity');
+  if (input?.isHost !== undefined && typeof input.isHost !== 'boolean') {
+    throw new LiveKitValidationError('INVALID_IS_HOST');
+  }
+  if (input?.canPublish !== undefined && typeof input.canPublish !== 'boolean') {
+    throw new LiveKitValidationError('INVALID_CAN_PUBLISH');
+  }
+  const isHost = input?.isHost ?? false;
   const ttlSeconds = validatePositiveInt(input?.ttlSeconds, 'ttl_seconds', 60, 86400) ?? 7200;
   const canPublishSources = toTrackSources(input?.canPublishSources);
 
@@ -174,9 +181,9 @@ export async function mintLiveKitToken(
   at.addGrant({
     roomJoin: true,
     room: roomName,
-    roomAdmin: Boolean(input?.isHost),
+    roomAdmin: isHost,
     canSubscribe: true,
-    canPublish: input?.canPublish ?? Boolean(input?.isHost),
+    canPublish: input?.canPublish ?? isHost,
     canPublishData: true,
     canPublishSources,
   });
@@ -236,10 +243,11 @@ export async function verifyLiveKitWebhook(
 
   const cfg = getLiveKitConfig(env);
   const receiver = new WebhookReceiver(cfg.apiKey, cfg.apiSecret);
+  let event: Awaited<ReturnType<WebhookReceiver['receive']>>;
   try {
-    const event = await receiver.receive(rawBody, authHeader);
-    return JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+    event = await receiver.receive(rawBody, authHeader);
   } catch {
     throw new Error('INVALID_WEBHOOK_SIGNATURE');
   }
+  return JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
 }
