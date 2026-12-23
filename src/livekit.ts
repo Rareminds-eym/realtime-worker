@@ -86,6 +86,30 @@ function toTrackSources(sources?: ConnectTrackSource[]): TrackSource[] | undefin
   return mapped.length > 0 ? mapped : undefined;
 }
 
+const LIVEKIT_RPC_TIMEOUT_MS = 10_000;
+
+async function withLiveKitTimeout<T>(promise: Promise<T>, timeoutMs = LIVEKIT_RPC_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('LIVEKIT_TIMEOUT')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function isRoomNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  if (status === 404) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /not[\s_-]*found|does not exist/i.test(msg);
+}
+
 export async function createLiveKitRoom(
   env: LiveKitEnv,
   input: {
@@ -101,11 +125,13 @@ export async function createLiveKitRoom(
 
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  const room = await client.createRoom({
-    name: roomName,
-    maxParticipants,
-    emptyTimeout,
-  });
+  const room = await withLiveKitTimeout(
+    client.createRoom({
+      name: roomName,
+      maxParticipants,
+      emptyTimeout,
+    }),
+  );
   return { sid: room.sid, name: room.name };
 }
 
@@ -113,7 +139,12 @@ export async function closeLiveKitRoom(env: LiveKitEnv, roomName: string): Promi
   const validRoomName = requireNonEmptyString(roomName, 'room_name');
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  await client.deleteRoom(validRoomName);
+  try {
+    await withLiveKitTimeout(client.deleteRoom(validRoomName));
+  } catch (err) {
+    if (isRoomNotFoundError(err)) return;
+    throw err;
+  }
 }
 
 export async function mintLiveKitToken(
@@ -178,14 +209,16 @@ export async function updateLiveKitParticipantPermissions(
 
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  await client.updateParticipant(roomName, identity, {
-    permission: {
-      canSubscribe: true,
-      canPublish: input.canPublish,
-      canPublishData: true,
-      canPublishSources,
-    },
-  });
+  await withLiveKitTimeout(
+    client.updateParticipant(roomName, identity, {
+      permission: {
+        canSubscribe: true,
+        canPublish: input.canPublish,
+        canPublishData: true,
+        canPublishSources,
+      },
+    }),
+  );
   return { ok: true };
 }
 
@@ -203,6 +236,10 @@ export async function verifyLiveKitWebhook(
 
   const cfg = getLiveKitConfig(env);
   const receiver = new WebhookReceiver(cfg.apiKey, cfg.apiSecret);
-  const event = await receiver.receive(rawBody, authHeader);
-  return JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+  try {
+    const event = await receiver.receive(rawBody, authHeader);
+    return JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+  } catch {
+    throw new Error('INVALID_WEBHOOK_SIGNATURE');
+  }
 }

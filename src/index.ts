@@ -18,7 +18,12 @@ import {
 
 type WorkerEnv = Env & LiveKitEnv;
 
-const SAFE_LIVEKIT_ERRORS = new Set(['LIVEKIT_NOT_CONFIGURED', 'MISSING_WEBHOOK_SIGNATURE']);
+const SAFE_LIVEKIT_ERRORS = new Set([
+  'LIVEKIT_NOT_CONFIGURED',
+  'MISSING_WEBHOOK_SIGNATURE',
+  'INVALID_WEBHOOK_SIGNATURE',
+  'LIVEKIT_TIMEOUT',
+]);
 
 async function runLiveKitRpc<T>(op: string, fn: () => Promise<T>): Promise<T> {
   try {
