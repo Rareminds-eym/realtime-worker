@@ -10,4 +10,9 @@ export interface Env {
 
   // Service bindings
   SSO_SERVICE: any;
+
+  // LiveKit Cloud credentials (optional secrets)
+  LIVEKIT_URL?: string;
+  LIVEKIT_API_KEY?: string;
+  LIVEKIT_API_SECRET?: string;
 }
