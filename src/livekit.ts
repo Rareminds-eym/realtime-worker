@@ -83,7 +83,7 @@ function toTrackSources(sources?: ConnectTrackSource[]): TrackSource[] | undefin
       throw new LiveKitValidationError('INVALID_TRACK_SOURCE');
     }
   }
-  return mapped.length > 0 ? mapped : undefined;
+  return mapped;
 }
 
 const LIVEKIT_RPC_TIMEOUT_MS = 10_000;
