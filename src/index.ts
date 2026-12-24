@@ -5,15 +5,97 @@ export type { QueueMessageBody };
 
 import { getPartitionId, TOTAL_PARTITIONS } from './utils';
 import { ticketPartition } from './connection-tickets';
+import {
+  closeLiveKitRoom,
+  createLiveKitRoom,
+  LiveKitValidationError,
+  mintLiveKitToken,
+  updateLiveKitParticipantPermissions,
+  verifyLiveKitWebhook,
+  type ConnectTrackSource,
+  type LiveKitEnv,
+} from './livekit';
 
-export default class RealtimeWorker extends WorkerEntrypoint<Env> {
-  declare env: Env;
+type WorkerEnv = Env & LiveKitEnv;
+
+const SAFE_LIVEKIT_ERRORS = new Set([
+  'LIVEKIT_NOT_CONFIGURED',
+  'MISSING_WEBHOOK_SIGNATURE',
+  'INVALID_WEBHOOK_SIGNATURE',
+  'LIVEKIT_TIMEOUT',
+]);
+
+async function runLiveKitRpc<T>(op: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof LiveKitValidationError) {
+      throw err;
+    }
+    if (err instanceof Error && SAFE_LIVEKIT_ERRORS.has(err.message)) {
+      throw err;
+    }
+    console.error(JSON.stringify({
+      message: 'LiveKit RPC failed',
+      op,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    throw new Error('LIVEKIT_ERROR');
+  }
+}
+
+export default class RealtimeWorker extends WorkerEntrypoint<WorkerEnv> {
+  declare env: WorkerEnv;
 
   async issueConnectionTicket(userId: string): Promise<{ticket:string;expiresAt:number}> {
     if (!/^[a-f0-9-]{36}$/i.test(userId)) throw new Error('INVALID_USER');
     const id = this.env.REALTIME_HUB.idFromName(`partition-${getPartitionId(userId)}`);
     const stub = this.env.REALTIME_HUB.get(id) as unknown as {issueConnectionTicket(userId:string):Promise<{ticket:string;expiresAt:number}>};
     return stub.issueConnectionTicket(userId);
+  }
+
+  async createLiveKitRoom(input: {
+    roomName: string;
+    maxParticipants?: number;
+    emptyTimeoutSeconds?: number;
+  }): Promise<{ sid?: string; name?: string }> {
+    return runLiveKitRpc('createLiveKitRoom', () => createLiveKitRoom(this.env, input));
+  }
+
+  async closeLiveKitRoom(roomName: string): Promise<void> {
+    return runLiveKitRpc('closeLiveKitRoom', () => closeLiveKitRoom(this.env, roomName));
+  }
+
+  async mintLiveKitToken(input: {
+    roomName: string;
+    identity: string;
+    name?: string;
+    isHost?: boolean;
+    canPublish?: boolean;
+    canPublishSources?: ConnectTrackSource[];
+    ttlSeconds?: number;
+  }): Promise<{ serverUrl: string; participantToken: string; expiresAt: string }> {
+    return runLiveKitRpc('mintLiveKitToken', () => mintLiveKitToken(this.env, input));
+  }
+
+  async updateLiveKitParticipantPermissions(input: {
+    roomName: string;
+    identity: string;
+    canPublish: boolean;
+    canPublishSources?: ConnectTrackSource[];
+  }): Promise<{ ok: true }> {
+    return runLiveKitRpc('updateLiveKitParticipantPermissions', () =>
+      updateLiveKitParticipantPermissions(this.env, input),
+    );
+  }
+
+  async verifyLiveKitWebhook(
+    rawBody: string,
+    authHeader: string | null,
+  ): Promise<Record<string, unknown>> {
+    return runLiveKitRpc('verifyLiveKitWebhook', () =>
+      verifyLiveKitWebhook(this.env, rawBody, authHeader),
+    );
   }
 
   /**

@@ -20,7 +20,8 @@ max_batch_size = 10
 max_batch_timeout = 5
 
 [vars]
-# No additional vars required
+# LiveKit Cloud WebSocket URL; set LIVEKIT_API_KEY and LIVEKIT_API_SECRET as Cloudflare Worker secrets.
+LIVEKIT_URL = "wss://skill-echosystem-connect-prv2w8jz.livekit.cloud"
 
 # ============================================================================
 # DEVELOPMENT -> wrangler deploy --env dev
@@ -45,6 +46,9 @@ queue = "realtime-events-queue-dev"
 queue = "realtime-events-queue-dev"
 max_batch_size = 10
 max_batch_timeout = 5
+
+[env.dev.vars]
+LIVEKIT_URL = "wss://skill-echosystem-connect-prv2w8jz.livekit.cloud"
 
 # ============================================================================
 # QA -> wrangler deploy --config wrangler.toml --env qa
@@ -76,3 +80,9 @@ queue = "realtime-events-queue-qa"
 queue = "realtime-events-queue-qa"
 max_batch_size = 100
 max_batch_timeout = 1
+
+# Required secrets for env.qa (configure in Cloudflare / `wrangler secret put --env qa`):
+#   LIVEKIT_API_KEY
+#   LIVEKIT_API_SECRET
+[env.qa.vars]
+LIVEKIT_URL = "wss://skill-echosystem-connect-prv2w8jz.livekit.cloud"

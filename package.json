@@ -18,5 +18,8 @@
     "typescript": "^5.7.0",
     "vitest": "^2.1.8",
     "wrangler": "4.120.1"
+  },
+  "dependencies": {
+    "livekit-server-sdk": "^2.21.0"
   }
 }
