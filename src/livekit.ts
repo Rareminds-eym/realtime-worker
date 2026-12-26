@@ -20,6 +20,33 @@ export interface LiveKitConfig {
   apiSecret: string;
 }
 
+export class LiveKitValidationError extends Error {
+  constructor(code: string) {
+    super(code);
+    this.name = 'LiveKitValidationError';
+  }
+}
+
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new LiveKitValidationError(`INVALID_${field.toUpperCase()}`);
+  }
+  return value.trim();
+}
+
+function validatePositiveInt(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new LiveKitValidationError(`INVALID_${field.toUpperCase()}`);
+  }
+  return value;
+}
+
 export function isLiveKitConfigured(env: LiveKitEnv): boolean {
   return Boolean(env.LIVEKIT_URL && env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET);
 }
@@ -41,7 +68,10 @@ export function getLiveKitConfig(env: LiveKitEnv): LiveKitConfig {
 }
 
 function toTrackSources(sources?: ConnectTrackSource[]): TrackSource[] | undefined {
-  if (!sources) return undefined;
+  if (sources === undefined) return undefined;
+  if (!Array.isArray(sources)) {
+    throw new LiveKitValidationError('INVALID_TRACK_SOURCES');
+  }
   const mapped: TrackSource[] = [];
   for (const s of sources) {
     if (s === 'camera') mapped.push(TrackSource.CAMERA);
@@ -49,9 +79,35 @@ function toTrackSources(sources?: ConnectTrackSource[]): TrackSource[] | undefin
     else if (s === 'screen_share') {
       mapped.push(TrackSource.SCREEN_SHARE);
       mapped.push(TrackSource.SCREEN_SHARE_AUDIO);
+    } else {
+      throw new LiveKitValidationError('INVALID_TRACK_SOURCE');
     }
   }
   return mapped;
+}
+
+const LIVEKIT_RPC_TIMEOUT_MS = 10_000;
+
+async function withLiveKitTimeout<T>(promise: Promise<T>, timeoutMs = LIVEKIT_RPC_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('LIVEKIT_TIMEOUT')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function isRoomNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  if (status === 404) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /not[\s_-]*found|does not exist/i.test(msg);
 }
 
 export async function createLiveKitRoom(
@@ -61,20 +117,34 @@ export async function createLiveKitRoom(
     maxParticipants?: number;
     emptyTimeoutSeconds?: number;
   },
-) {
+): Promise<{ sid?: string; name?: string }> {
+  const roomName = requireNonEmptyString(input?.roomName, 'room_name');
+  const maxParticipants = validatePositiveInt(input?.maxParticipants, 'max_participants', 1, 10000);
+  const emptyTimeout =
+    validatePositiveInt(input?.emptyTimeoutSeconds, 'empty_timeout_seconds', 10, 86400) ?? 300;
+
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  return client.createRoom({
-    name: input.roomName,
-    maxParticipants: input.maxParticipants,
-    emptyTimeout: input.emptyTimeoutSeconds ?? 300,
-  });
+  const room = await withLiveKitTimeout(
+    client.createRoom({
+      name: roomName,
+      maxParticipants,
+      emptyTimeout,
+    }),
+  );
+  return { sid: room.sid, name: room.name };
 }
 
 export async function closeLiveKitRoom(env: LiveKitEnv, roomName: string): Promise<void> {
+  const validRoomName = requireNonEmptyString(roomName, 'room_name');
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  await client.deleteRoom(roomName);
+  try {
+    await withLiveKitTimeout(client.deleteRoom(validRoomName));
+  } catch (err) {
+    if (isRoomNotFoundError(err)) return;
+    throw err;
+  }
 }
 
 export async function mintLiveKitToken(
@@ -89,23 +159,33 @@ export async function mintLiveKitToken(
     ttlSeconds?: number;
   },
 ): Promise<{ serverUrl: string; participantToken: string; expiresAt: string }> {
-  const cfg = getLiveKitConfig(env);
-  const ttlSeconds = input.ttlSeconds ?? 7200;
+  const roomName = requireNonEmptyString(input?.roomName, 'room_name');
+  const identity = requireNonEmptyString(input?.identity, 'identity');
+  if (input?.isHost !== undefined && typeof input.isHost !== 'boolean') {
+    throw new LiveKitValidationError('INVALID_IS_HOST');
+  }
+  if (input?.canPublish !== undefined && typeof input.canPublish !== 'boolean') {
+    throw new LiveKitValidationError('INVALID_CAN_PUBLISH');
+  }
+  const isHost = input?.isHost ?? false;
+  const ttlSeconds = validatePositiveInt(input?.ttlSeconds, 'ttl_seconds', 60, 86400) ?? 7200;
+  const canPublishSources = toTrackSources(input?.canPublishSources);
 
+  const cfg = getLiveKitConfig(env);
   const at = new AccessToken(cfg.apiKey, cfg.apiSecret, {
-    identity: input.identity,
-    name: input.name,
+    identity,
+    name: typeof input?.name === 'string' ? input.name : undefined,
     ttl: ttlSeconds,
   });
 
   at.addGrant({
     roomJoin: true,
-    room: input.roomName,
-    roomAdmin: Boolean(input.isHost),
+    room: roomName,
+    roomAdmin: isHost,
     canSubscribe: true,
-    canPublish: input.canPublish ?? Boolean(input.isHost),
+    canPublish: input?.canPublish ?? isHost,
     canPublishData: true,
-    canPublishSources: toTrackSources(input.canPublishSources),
+    canPublishSources,
   });
 
   const participantToken = await at.toJwt();
@@ -126,87 +206,48 @@ export async function updateLiveKitParticipantPermissions(
     canPublish: boolean;
     canPublishSources?: ConnectTrackSource[];
   },
-) {
+): Promise<{ ok: true }> {
+  const roomName = requireNonEmptyString(input?.roomName, 'room_name');
+  const identity = requireNonEmptyString(input?.identity, 'identity');
+  if (typeof input?.canPublish !== 'boolean') {
+    throw new LiveKitValidationError('INVALID_CAN_PUBLISH');
+  }
+  const canPublishSources = toTrackSources(input?.canPublishSources);
+
   const cfg = getLiveKitConfig(env);
   const client = new RoomServiceClient(cfg.httpUrl, cfg.apiKey, cfg.apiSecret);
-  return client.updateParticipant(input.roomName, input.identity, {
-    permission: {
-      canSubscribe: true,
-      canPublish: input.canPublish,
-      canPublishData: true,
-      canPublishSources: toTrackSources(input.canPublishSources),
-    },
-  });
+  await withLiveKitTimeout(
+    client.updateParticipant(roomName, identity, {
+      permission: {
+        canSubscribe: true,
+        canPublish: input.canPublish,
+        canPublishData: true,
+        canPublishSources,
+      },
+    }),
+  );
+  return { ok: true };
 }
 
 export async function verifyLiveKitWebhook(
   env: LiveKitEnv,
   rawBody: string,
   authHeader: string | null,
-) {
-  const cfg = getLiveKitConfig(env);
-  if (!authHeader) {
+): Promise<Record<string, unknown>> {
+  if (typeof rawBody !== 'string') {
+    throw new LiveKitValidationError('INVALID_RAW_BODY');
+  }
+  if (!authHeader || typeof authHeader !== 'string' || !authHeader.trim()) {
     throw new Error('MISSING_WEBHOOK_SIGNATURE');
   }
+
+  const cfg = getLiveKitConfig(env);
   const receiver = new WebhookReceiver(cfg.apiKey, cfg.apiSecret);
-  return receiver.receive(rawBody, authHeader);
-}
-
-export async function handleLiveKitRequest(request: Request, env: LiveKitEnv): Promise<Response> {
-  const url = new URL(request.url);
-  const method = request.method.toUpperCase();
-  const path = url.pathname.replace(/^\/livekit\/?/, '').replace(/\/+$/, '');
-
+  let event: Awaited<ReturnType<WebhookReceiver['receive']>>;
   try {
-    if (method === 'GET' && path === 'health') {
-      return Response.json({ ok: true, livekitConfigured: isLiveKitConfigured(env) });
-    }
-    if (method === 'POST' && path === 'rooms') {
-      const body = (await request.json()) as {
-        roomName: string;
-        maxParticipants?: number;
-        emptyTimeoutSeconds?: number;
-      };
-      const room = await createLiveKitRoom(env, body);
-      return Response.json({ room });
-    }
-    if (method === 'DELETE' && path.startsWith('rooms/')) {
-      const roomName = decodeURIComponent(path.slice('rooms/'.length));
-      await closeLiveKitRoom(env, roomName);
-      return Response.json({ ok: true });
-    }
-    if (method === 'POST' && path === 'tokens') {
-      const body = (await request.json()) as {
-        roomName: string;
-        identity: string;
-        name?: string;
-        isHost?: boolean;
-        canPublish?: boolean;
-        canPublishSources?: ConnectTrackSource[];
-        ttlSeconds?: number;
-      };
-      const token = await mintLiveKitToken(env, body);
-      return Response.json(token);
-    }
-    if (method === 'POST' && path === 'participants/permissions') {
-      const body = (await request.json()) as {
-        roomName: string;
-        identity: string;
-        canPublish: boolean;
-        canPublishSources?: ConnectTrackSource[];
-      };
-      await updateLiveKitParticipantPermissions(env, body);
-      return Response.json({ ok: true });
-    }
-    if (method === 'POST' && path === 'webhooks/verify') {
-      const body = (await request.json()) as { rawBody: string; authHeader: string | null };
-      const event = await verifyLiveKitWebhook(env, body.rawBody, body.authHeader);
-      return Response.json({ event });
-    }
-    return Response.json({ error: 'Not Found' }, { status: 404 });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'LIVEKIT_ERROR';
-    const status = message === 'MISSING_WEBHOOK_SIGNATURE' ? 401 : message === 'LIVEKIT_NOT_CONFIGURED' ? 503 : 500;
-    return Response.json({ error: message }, { status });
+    event = await receiver.receive(rawBody, authHeader);
+  } catch {
+    throw new Error('INVALID_WEBHOOK_SIGNATURE');
   }
+  return JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
 }
